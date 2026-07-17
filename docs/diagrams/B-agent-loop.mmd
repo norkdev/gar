@@ -1,0 +1,25 @@
+flowchart TB
+  START(["run_until_gate(run_id)"]) --> LOAD["load RunState from RunStore"]
+  LOAD --> DISPATCH{"status?"}
+
+  DISPATCH -- DERIVING_CONCEPT --> P1["phase_derive_concept<br/>read idea notes → concept<br/><i>tier: Haiku</i>"]
+  DISPATCH -- SEARCHING --> P2["phase_search<br/>query → rerank → cluster<br/><i>tier: Haiku</i>"]
+  DISPATCH -- EVALUATING --> P3["phase_compose_report<br/>compose + ground<br/><i>tier: Sonnet</i>"]
+
+  subgraph inner["Inner reason/act loop (per phase)"]
+    THINK["LLMClient.complete()<br/>audit: llm.complete"] --> TC{"tool calls?"}
+    TC -- yes --> REG["ToolRegistry.dispatch<br/>search_* · search_ideas"]
+    REG --> ACC["accumulate results"] --> THINK
+    TC -- no --> DONE["phase result"]
+  end
+
+  P1 --> inner
+  P2 --> inner
+  P3 --> inner
+
+  DONE --> SAVE["persist state → store"]
+  SAVE --> GATE{"AWAITING_* or terminal?"}
+  GATE -- "yes" --> RET(["return — client polls / human acts"])
+  GATE -- "no" --> DISPATCH
+
+  THINK -. "Protocol seam" .-> LLM["LLMClient<br/>AnthropicLLM ⟷ BedrockLLM<br/>(GAR_LLM_PROVIDER)"]

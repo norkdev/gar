@@ -1,0 +1,54 @@
+flowchart TB
+  subgraph data["GarDataStack ✅"]
+    DDB["DynamoDB · gar-runs"]
+    S3S["S3 · run state / pool"]
+  end
+
+  subgraph auth["GarAuthStack ✅"]
+    POOL["Cognito User Pool<br/>self-signup off"]
+    M2M["M2M app client (+ secret)<br/>resource server: gar-api/access"]
+    DOM["Hosted UI domain"]
+  end
+
+  subgraph backend["GarBackendStack ✅"]
+    LAM["Lambda (arm64) + Mangum"]
+    FURL["Function URL · NONE + CORS"]
+    SEC["Secrets Manager ×2<br/>Anthropic + Voyage keys"]
+    IAM["IAM · async self-invoke"]
+    LAM --- FURL
+  end
+
+  subgraph frontend["GarFrontendStack ✅"]
+    S3W["S3 (private) + OAC"]
+    CF["CloudFront distribution"]
+    BC["Browser app client (PKCE)"]
+    CFG["config.json (runtime)<br/>apiUrl + cognito"]
+    DNS["custom domain<br/>ACM cert (us-east-1)"]
+    S3W --> CF
+    CF --> DNS
+  end
+
+  subgraph wf["GarWorkflowStack 🚧 scaffold"]
+    SFN["Step Functions (future)"]
+  end
+
+  LAM --> DDB
+  LAM --> S3S
+  LAM -. "verify JWT (issuer/JWKS)" .-> POOL
+  LAM --> SEC
+  CF -- "/* SPA" --> S3W
+  CF -- "API calls (Bearer)" --> FURL
+  BC -. "issues browser JWT" .-> POOL
+  CFG -. "written into" .-> S3W
+
+  ANTH["Anthropic API"]
+  VOY["Voyage API"]
+  ARX["arXiv API"]
+  LAM --> ANTH
+  LAM --> VOY
+  LAM --> ARX
+
+  classDef done fill:#c8e6c9,stroke:#1b5e20,color:#14401a;
+  classDef todo fill:#e0e0e0,stroke:#424242,color:#212121,stroke-dasharray:4 3;
+  class data,auth,backend,frontend done;
+  class wf todo;

@@ -1,0 +1,45 @@
+flowchart TB
+  subgraph public["Public side — sources/"]
+    PB["base.py · PublicSource (Protocol)<br/>name · tool_name · tool_description"]
+    AX["arxiv.py<br/>title + abstract + metadata only"]
+    WS["web_search.py<br/>(skeleton — Future Work)"]
+    PB -.-> AX
+    PB -.-> WS
+  end
+
+  subgraph private["Private side — ideas/"]
+    IW["walker.py · scan vault"]
+    IR["reader.py · load Markdown"]
+    IS["search.py · keyword search"]
+    IW --> IR --> IS
+  end
+
+  subgraph retr["retrieval/"]
+    RR["rerank.py · make_reranker()<br/>BM25 (default) | Embedding (Voyage)"]
+    EM["embedding.py · vectors"]
+    DR["directions.py · clustering<br/>positioning map + grouped gate"]
+    RC["recall.py · recall@K instrument"]
+    RR --> EM
+    RR --> DR
+  end
+
+  subgraph rep["reports/"]
+    RB["builder.py · compose Markdown"]
+    LK["linkify.py · citation links"]
+    NM["naming.py · report filename"]
+    RB --> LK
+    RB --> NM
+  end
+
+  AX -- candidates --> RR
+  RR -- ranked --> DR
+  DR -- directions --> GATE2["sources gate (grouped)"]
+  RR -- top-K --> RB
+  IS -- private snippets --> CONCEPT["concept derivation"]
+
+  EM -. "GAR_RERANKER=embedding" .-> VOY["Voyage API"]
+
+  classDef pub fill:#bbdefb,stroke:#0d47a1,color:#0d2c5e;
+  classDef priv fill:#ffe0b2,stroke:#e65100,color:#7a2e00;
+  class PB,AX,WS pub;
+  class IW,IR,IS priv;
