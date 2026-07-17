@@ -1,0 +1,38 @@
+flowchart TB
+  subgraph clients["Clients"]
+    WEB["Web UI (React)<br/>oidc-client-ts · PKCE"]
+    MCPC["gar-mcp (stdio)<br/>M2M bearer"]
+    CLI["gar CLI<br/>M2M bearer"]
+  end
+
+  COG["Cognito User Pool<br/>browser client + M2M client"]
+  WEB -. "Hosted UI sign-in" .-> COG
+  MCPC -. "client_credentials" .-> COG
+  CLI -. "client_credentials" .-> COG
+
+  FURL["Lambda Function URL<br/>auth NONE + CORS"]
+  WEB -- "Bearer JWT" --> FURL
+  MCPC -- "Bearer JWT" --> FURL
+  CLI -- "Bearer JWT" --> FURL
+
+  subgraph lambda["FastAPI on Lambda (main.handler + Mangum)"]
+    AUTH["auth.py · CognitoVerifier<br/>issuer / JWKS / sig / exp / scope<br/>→ AccessContext"]
+    R1["runs.py<br/>POST/GET/DELETE /runs<br/>/report · /activity · /back"]
+    R2["gates.py<br/>/runs/&#123;id&#125;/gates/&#123;concept,sources,report&#125;"]
+    R3["stream.py<br/>/runs/&#123;id&#125;/events (SSE; unused by browser)"]
+    SEG["segments.py · SegmentRunner"]
+  end
+
+  FURL --> AUTH
+  AUTH --> R1
+  AUTH --> R2
+  AUTH --> R3
+  R1 --> SEG
+  R2 --> SEG
+
+  SELF["Lambda self-invoke<br/>(main.handler worker branch)"]
+  SEG -- "InvokeAsync" --> SELF
+  SELF --> LOOP["run_until_gate (agent loop)"]
+  SEG -- "in-process (local dev)" --> LOOP
+
+  AUTH -. "GAR_COGNITO_ISSUER unset → open<br/>(local dev / tests)" .-> R1

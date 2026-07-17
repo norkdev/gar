@@ -1,0 +1,67 @@
+flowchart TB
+  subgraph clients["Clients"]
+    WEB["Web UI (React SPA)<br/>oidc-client-ts"]
+    MCPC["gar-mcp (stdio)"]
+    CLI["gar CLI"]
+  end
+
+  subgraph cog["Cognito User Pool — GarAuthStack + GarFrontendStack"]
+    HUI["Hosted UI domain"]
+    BC["Browser app client<br/>auth-code + PKCE · no secret"]
+    M2M["M2M app client<br/>client_credentials · has secret"]
+    RS["Resource server<br/>scope: gar-api/access"]
+    TEN["custom:tenant_id attribute"]
+    JWKS["JWKS endpoint<br/>/.well-known/jwks.json"]
+  end
+
+  %% token issuance (AuthN)
+  WEB == "① Hosted UI sign-in (PKCE)" ==> HUI
+  HUI == "② ID / access JWT" ==> WEB
+  MCPC == "① client_credentials" ==> M2M
+  CLI == "① client_credentials" ==> M2M
+  M2M == "② access JWT (scope gar-api/access)" ==> MCPC
+  M2M == "② access JWT" ==> CLI
+  BC -. "registers browser flow" .-> HUI
+  RS -. "defines scope" .-> M2M
+
+  %% request
+  WEB -- "③ Authorization: Bearer JWT" --> FURL
+  MCPC -- "③ Bearer JWT" --> FURL
+  CLI -- "③ Bearer JWT" --> FURL
+  FURL["Lambda Function URL<br/>auth NONE + CORS"] --> DEP
+
+  subgraph lambda["FastAPI on Lambda"]
+    DEP["get_access_context (deps.py)<br/>FastAPI dependency on every route"]
+
+    subgraph verify["CognitoVerifier.verify (auth.py) — AuthN"]
+      C1["resolve signing key<br/>PyJWKClient → JWKS"]
+      C2["jwt.decode · RS256 · issuer · exp"]
+      C3["client_id &#8712; allowed ids?"]
+      C4["scope contains required scope?"]
+      C5["sub present?"]
+      C1 --> C2 --> C3 --> C4 --> C5
+    end
+
+    AC["AccessContext<br/>tenant_id · user_id = sub · role = owner"]
+
+    subgraph rbac["ToolRegistry.tools_for(ctx) — AuthZ (rbac.py)"]
+      PUBB["public bucket<br/>(search_arxiv …) — always visible"]
+      PRIVB["private bucket<br/>(search_ideas) — visible only if<br/>role &#8712; PRIVATE_ROLES = &#123;owner&#125;"]
+    end
+  end
+
+  DEP --> verify
+  C5 --> AC
+  AC --> rbac
+  AC -. "tenant from claim" .-> TEN
+  C1 -. "fetch + cache" .-> JWKS
+
+  %% failure / disabled
+  DEP -. "no bearer token → 401" .-> ERR["HTTP 401"]
+  verify -. "AuthError → 401" .-> ERR
+  DEP == "GAR_COGNITO_ISSUER unset →<br/>default-owner (local dev / tests)" ==> AC
+
+  classDef pub fill:#bbdefb,stroke:#0d47a1,color:#0d2c5e;
+  classDef priv fill:#ffe0b2,stroke:#e65100,color:#7a2e00;
+  class PUBB pub;
+  class PRIVB,TEN priv;

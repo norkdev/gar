@@ -37,7 +37,10 @@ audit*.jsonl
 !.mcp.json.example
 
 # Local-only design notes (kept out of the public repo)
-implementation_brief.md
+notes/
+
+# Local screen recordings (README embeds are uploaded elsewhere, e.g. user-attachments)
+movie/
 
 # OS / editor
 .DS_Store

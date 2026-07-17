@@ -1,0 +1,16 @@
+sequenceDiagram
+  actor U as User
+  participant SPA as Web UI (oidc-client-ts)
+  participant H as Cognito Hosted UI
+  participant API as Lambda (deps + auth.py)
+
+  U->>SPA: open app (no session)
+  SPA->>H: redirect — auth request + PKCE challenge
+  U->>H: authenticate
+  H-->>SPA: redirect back with auth code
+  SPA->>H: exchange code + PKCE verifier
+  H-->>SPA: ID + access JWT (stored client-side)
+  SPA->>API: GET /runs · Authorization: Bearer JWT
+  API->>H: fetch JWKS (cached)
+  API->>API: verify sig/issuer/exp/client_id/scope → AccessContext
+  API-->>SPA: 200 (or 401 if invalid / expired)

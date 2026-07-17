@@ -1,0 +1,30 @@
+flowchart TB
+  subgraph P1["① Grounding required — grounding.py"]
+    G1["validate_report(report, candidates)"] --> G2{"every claim cites<br/>a retrieved source?"}
+    G2 -- no --> G3["grounding-retry<br/>recompose with feedback"]
+    G2 -- yes --> G4["pass · audit grounding.validate"]
+    G3 --> G1
+  end
+
+  subgraph P2["② Human-in-the-loop — hitl.py + gates.py"]
+    H1["3 gates: concept · sources · report"]
+    H2["agent prepares; human approves<br/>before private access / conclusions"]
+    H1 --> H2
+  end
+
+  subgraph P3["③ Audit log — audit.py"]
+    A1["AuditLogger.log(AuditRecord)"] --> A2["AuditSink<br/>File / S3 (JSONL, one object/record)"]
+    A2 --> A3["AuditReader.read_for_run<br/>→ GET /runs/&#123;id&#125;/activity"]
+  end
+
+  subgraph P4["④ Role-based access — rbac.py + tools.py"]
+    R1["AccessContext(tenant_id, user_id, role)"]
+    R2["ToolRegistry: public bucket | private bucket"]
+    R3["non-owner → idea tool NOT registered<br/>(uncallable, not just refused)"]
+    R1 --> R2 --> R3
+  end
+
+  LOOP(["agent loop step"]) --> P1
+  LOOP --> P3
+  LOOP --> P4
+  GATES(["gate POST"]) --> P2

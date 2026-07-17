@@ -1,0 +1,58 @@
+flowchart TB
+  subgraph Clients
+    WEB["Web UI · React SPA"]
+    MCPC["MCP server · gar-mcp<br/>(stdio)"]
+    CLI["CLI · gar"]
+  end
+
+  subgraph Boundary["API boundary — FastAPI on Lambda (Mangum)"]
+    AUTH["Cognito JWT gate<br/>auth.py → AccessContext"]
+    ROUTES["Routes<br/>/runs · /gates · /activity"]
+    WORKER["Async self-invoke worker<br/>segments.py"]
+  end
+
+  subgraph Core["Agent core (agent/)"]
+    LOOP["Agent loop<br/>run_until_gate · 3 phases"]
+    GOV["Governance<br/>grounding · HITL · audit · RBAC"]
+    RET["Retrieval<br/>rerank · directions · recall"]
+  end
+
+  subgraph Knowledge["Knowledge (segregated)"]
+    SRC["Public sources<br/>PublicSource → arXiv"]
+    IDEAS["Private ideas<br/>Markdown vault"]
+    REP["Reports<br/>builder · linkify"]
+  end
+
+  subgraph Persistence
+    RUNS["RunStore<br/>InMemory / DynamoDB + S3"]
+    AUD["Audit sink<br/>File / S3 (JSONL)"]
+  end
+
+  subgraph Ext["External APIs"]
+    ARXIV["arXiv API"]
+    ANTH["Anthropic API<br/>Haiku + Sonnet"]
+    VOY["Voyage API<br/>(opt-in embeddings)"]
+  end
+
+  WEB --> AUTH
+  MCPC --> AUTH
+  CLI --> AUTH
+  AUTH --> ROUTES
+  ROUTES --> LOOP
+  ROUTES --> WORKER
+  WORKER --> LOOP
+  LOOP --> GOV
+  LOOP --> RET
+  LOOP --> SRC
+  LOOP --> IDEAS
+  LOOP --> REP
+  SRC --> ARXIV
+  RET --> VOY
+  LOOP --> ANTH
+  LOOP --> RUNS
+  GOV --> AUD
+
+  classDef pub fill:#bbdefb,stroke:#0d47a1,color:#0d2c5e;
+  classDef priv fill:#ffe0b2,stroke:#e65100,color:#7a2e00;
+  class SRC,ARXIV pub;
+  class IDEAS priv;

@@ -28,22 +28,40 @@ mechanism on its own. "Guided" sits at the surface because the agent is
 not fully autonomous; "governance" describes how that guidance is enforced
 inside.
 
-> Status (v2.1.0): backend complete and **deployed to AWS** (Lambda +
-> DynamoDB + S3 + Secrets Manager), verified live; 453 unit / integration
-> tests passing; end-to-end smoke runs against the live arXiv and Anthropic
-> Claude APIs have produced complete, cited reports, driven over the
-> Web UI, the MCP server, and the cloud deployment. Retrieval has a swappable **rerank
-> stack** (dependency-free BM25 by default; opt-in **semantic reranking**
-> via an external embeddings API) and embedding-based **clustering** that
-> turns the candidate pool into a positioning map. **Per-phase model
-> tiers** (Haiku for the cheap, high-volume phases; Sonnet for the report)
-> cut cost. A third client — an MCP server (`gar-mcp`) exposing the
-> governed gates over stdio — ships alongside the CLI and Web UI. **v2.x**
-> lifts the same backend to AWS (Lambda + DynamoDB + S3 + Secrets Manager,
-> async self-invoke worker, Cognito auth), deployed and verified live.
-> **v2.1** adds unified **Cognito JWT** auth (one path: M2M for the MCP/CLI
-> clients, sign-in for the browser) and **public browser hosting** (S3 +
-> CloudFront behind a custom domain).
+<p align="center">
+  <img src="docs/gar_in_action.gif" alt="A GAR survey run: idea memo upload → concept review → source selection → final cited report" width="600">
+</p>
+
+> **Status (v2.1.0): deployed to AWS and verified live** — end-to-end runs
+> against the live arXiv and Anthropic APIs produce complete, cited reports;
+> 453 unit / integration tests passing.
+>
+> - **v1** — the complete governed system, local: agent loop + four
+>   governance mechanisms, three clients (Web UI · CLI · MCP server),
+>   swappable reranking (BM25 default, opt-in embeddings), directions
+>   clustering, per-phase model tiers.
+> - **v2.0** — the same backend on AWS: Lambda + DynamoDB + S3 +
+>   Secrets Manager, async self-invoke worker.
+> - **v2.1** — unified Cognito JWT auth (one path: M2M for MCP/CLI,
+>   sign-in for the browser) and public browser hosting (S3 + CloudFront
+>   behind a custom domain).
+
+**Just want to run it?** → [Running locally](#running-locally) · [MCP
+setup](docs/mcp.md) · [AWS deploy](docs/deploy.md)
+
+**Contents:**
+[Why this exists](#why-this-exists-the-design-judgements) ·
+[Governance mechanisms](#the-four-governance-mechanisms) ·
+[Architecture (AWS)](#architecture) ·
+[Local development](#local-development-mode) ·
+[Retrieval](#retrieval-treated-as-a-design-judgement-not-a-hardcoded-choice) ·
+[Directions clustering](#from-a-list-to-a-map-clustering-candidates-into-directions) ·
+[Model tiers](#cost-per-phase-model-tiers) ·
+[Three clients](#three-clients-one-governed-loop) ·
+[Scope](#scope-v21) ·
+[Scale seams](#seven-scale-seams-baked-into-v1) ·
+[Running locally](#running-locally) ·
+[Repository tour](#repository-tour)
 
 ---
 
@@ -150,8 +168,10 @@ an explicit rule against passing private content to web search.
 
 The same RBAC machinery means **the private tool is structurally absent**
 from the LLM's tool list when the caller's role doesn't have private
-access — not refused at call time, but unmentioned in the schema. v1 has
-a single user with full access, but the seam is built in.
+access — not refused at call time, but unmentioned in the schema. Since
+v2.1 every caller is a real identity (the verified Cognito token's `sub`
+becomes the run's owner); roles are still owner-only today, and the
+multi-role seam stays built in.
 
 ---
 
@@ -161,8 +181,8 @@ One file per concern, under `backend/src/gar_backend/governance/`:
 
 | File | What it does | Visible artifact |
 |---|---|---|
-| `audit.py` | Structured JSONL log of every LLM call, tool dispatch, and grounding check. Schema-versioned. | `audit.jsonl` |
-| `hitl.py` | State machine for the three approval gates (concept review → source selection → report approval). Pure functions over a frozen `RunState`; durable for free. | `RunState.status` |
+| `audit.py` | Structured JSONL log of every LLM call, tool dispatch, and grounding check. Schema-versioned. | `audit.jsonl` locally; one S3 object per record on AWS |
+| `hitl.py` | State machine for the three approval gates (concept review → source selection → report approval), plus one-step **back** transitions (sources → concept, report → sources; the retained candidate pool is re-presented, no re-search). Pure functions over a frozen `RunState`; durable for free. | `RunState.status` |
 | `grounding.py` | Citation parser + validator. Catches fabricated and malformed citations. | `GroundingReport` audit entries |
 | `rbac.py` | Public/private tool registries. Tools are placed in buckets by role; non-owner roles never see private tools in the schema. | `ToolRegistry.tools_for(ctx)` |
 
@@ -173,18 +193,97 @@ to understand what the agent actually did on a given run reads
 
 ---
 
-## Architecture (v1)
+## Architecture
+
+What is deployed today (v2.1): the browser loads a React SPA from S3 +
+CloudFront, signs in through the Cognito Hosted UI, and calls the same
+FastAPI app that runs locally — packaged with Docker (arm64/Graviton),
+served on Lambda via **Mangum** behind a Function URL. Machine clients
+(MCP / CLI) skip the browser and authenticate with a Cognito M2M token.
+
+```
+ Browser ──► CloudFront ──► S3 (React SPA + runtime config.json)
+    │          sign-in: Cognito Hosted UI (auth-code + PKCE)
+    │
+    │ Bearer JWT            ┌───── AWS · ap-northeast-1 (backend) ─────┐
+    ├──────────────────────►│ Lambda Function URL (auth NONE + CORS)   │
+    │                       │   │  Cognito JWT gate (api/auth.py)      │
+ MCP / CLI                  │   ▼                                      │
+ (Cognito M2M token)        │ Lambda ── Mangum ──► FastAPI             │
+                            │   │       (the same app as local dev)    │
+                            │   │  async self-invoke: one segment per  │
+                            │   │  invocation, to the next HITL gate   │
+                            │   ▼                                      │
+                            │ DynamoDB (RunStore, durable gates)       │
+                            │ S3 (candidate pool + audit records)      │
+                            │ Secrets Manager (Anthropic + Voyage)     │
+                            └──────────────────┬───────────────────────┘
+                                               ▼
+                    arXiv API · Anthropic API (Haiku + Sonnet) · Voyage API
+```
+
+- **Auth** — the Function URL is `NONE` (no SigV4); every run/gate route is
+  gated in-app by **Cognito JWT verification** (`api/auth.py`). One path for
+  everyone: machine clients use the OAuth2 client-credentials (M2M) grant,
+  the browser signs in with auth-code + PKCE; both send
+  `Authorization: Bearer <jwt>`.
+- **State** — `RunState` lives in **DynamoDB** (one item per run, a
+  `tenant-index` GSI for listing). The sources gate's large candidate pool
+  would blow DynamoDB's 400 KB item limit, so it is offloaded to **S3** and
+  rehydrated on read. The **audit log** is a durable S3 sink — one immutable
+  object per record, because a run is split across multiple Lambda
+  invocations and a single per-run object would be overwritten.
+- **Async execution** — a survey segment (derive / search / compose) runs for
+  minutes, far past the 30 s Function URL cap. So a request **schedules** the
+  segment and returns immediately; the Lambda **self-invokes asynchronously**
+  to run it under the full 15-minute budget, and the client polls
+  `GET /runs/{id}`. Each HITL gate ends one invocation; approval starts the
+  next. Step Functions orchestration is the planned evolution of this seam.
+- **Secrets** — the Anthropic key (and the optional Voyage key) lives in
+  **Secrets Manager**, fetched once per cold start; never in the image, an
+  env var, or git.
+- **Frontend hosting** — a private S3 bucket behind CloudFront (OAC) on a
+  custom domain. Auth settings and the API base URL arrive via a runtime
+  `config.json`, so one build serves any environment.
+
+The governance pillars run unchanged in the cloud: **grounding** is the same
+compose-time check; **HITL** gates are durable across invocations in
+DynamoDB; the **audit log** keeps its schema (`schema_version`) on S3;
+**role-based access** still hides private-idea tools; and the boundary
+**auth check** (seam #7) is real Cognito JWT verification.
+
+### How it got here (v1 → v2.0 → v2.1)
+
+v1 built the complete governed system running locally — same loop, gates,
+governance, and clients. v2.0 lifted the **identical** `gar_backend.main:app`
+to AWS in small, independently deployable slices (`docs/plan.md` §3): nothing
+about the agent changed, only where state lives and how the process is
+invoked. v2.1 replaced the interim shared-key gate with unified Cognito JWT
+auth (D-206), added owner-scoped data and sessions (D-202 / D-204), and made
+the browser public — it had deliberately waited for real per-user auth
+rather than ship a weak shared-key-in-JS (the Option-C call; `docs/plan.md`
+§10). Each step was verified live end-to-end before the next. The seven
+scale seams listed further below are what made the lift localized rather
+than a rewrite.
+
+## Local development mode
+
+The same codebase runs with no AWS at all — this is how the tests run and
+how you develop. With no Cognito pool configured, auth is disabled; the
+`RunStore` is an in-process map; the audit sink is a local `audit.jsonl`;
+the async worker is a fire-and-forget task on the serving event loop.
 
 ```
 ┌─────────────────────┐         ┌──────────────────────────────────────┐
 │ Vite + React + TS   │  HTTP   │ FastAPI                              │
-│ (5 views, SSE feed) │ ◄────►  │  ├─ api/        REST + SSE endpoints │
+│ (7 views, polling)  │ ◄────►  │  ├─ api/        REST · auth · worker │
 └─────────────────────┘         │  ├─ agent/      LLM client + loop    │
                                 │  ├─ governance/ audit/hitl/grounding │
                                 │  │                /rbac              │
                                 │  ├─ sources/    public retrieval     │
                                 │  ├─ ideas/      private (Markdown)   │
                                 │  ├─ reports/    save to vault        │
+                                │  ├─ retrieval/  rerank + directions  │
                                 │  └─ state/      RunStore             │
                                 └────┬──────────────┬───────────┬──────┘
                                      │              │           │
@@ -195,105 +294,20 @@ to understand what the agent actually did on a given run reads
                                   back-off)   per phase)
 ```
 
-- **Frontend**: 5 views routed by `RunState.status`; the final report renders
-  as Markdown. (v1 showed a live SSE activity feed during long POSTs; v2.0
-  replaced it with polling — see the v2.0 section.)
-- **Backend**: in v1 the agent loop runs synchronously within each gate POST;
-  state persists across requests via `RunStore` (in-memory in v1, DynamoDB in
-  v2.0). v2.0 runs the loop off the request thread (async worker).
+- **Frontend**: 7 views routed by `RunState.status`; the final report renders
+  as Markdown; while a segment runs, the browser polls run state plus an
+  activity feed read back from the audit log.
 - **Public source**: arXiv via its public API. The implementation is
   generic (`PublicSource` Protocol) so adding PubMed / Semantic Scholar /
   Crossref later is a localized change.
 - **Private source**: the user's Markdown idea notes (an Obsidian vault
-  or any folder). v1 reads `.md` only; `.gitignore` and `.ignore` are
-  honored.
+  or any folder). Markdown only; `.gitignore` and `.ignore` are honored.
 - **Reranker**: candidates are ordered by concept-relevance before the
   sources gate. Default is dependency-free BM25; an opt-in semantic
   reranker calls an external embeddings API (Voyage) and additionally
   clusters the pool into topic *directions* (see the two sections below).
   Voyage is therefore an optional fourth external dependency, used only
   when semantic reranking is enabled.
-
-The deployment target is AWS — **v2.0 lifts this same backend to the cloud**
-(next section). The seven scale seams listed further below were in the v1
-code from the start, which is what made the lift localized rather than a
-rewrite.
-
----
-
-## Architecture (v2.0) — the AWS deployment
-
-v2.0 runs the **identical** `gar_backend.main:app` on AWS. Nothing about the
-agent loop, the gates, or the governance layer changed; what changed is where
-state lives and how the process is invoked. The lift was deliberately staged
-as small, independently deployable slices (see `plan.md` §3), each verified
-live before the next.
-
-```
-                         ┌──────────────── AWS · ap-northeast-1 ────────────────┐
- MCP / CLI ──┐           │                                                      │
- (Bearer JWT)│  HTTPS    │   Lambda Function URL (auth NONE, CORS)              │
-             ├─────────► │     │  Cognito JWT gate (api/auth verifies)         │
- Cognito ◄───┘           │     ▼                                                │
- (M2M token)             │   Lambda  ── Mangum ──►  FastAPI (the v1 app)        │
-                         │     │  ▲                   │                          │
-                         │     │  └── self-invoke ────┘  (InvocationType=Event)  │
-                         │     │      async worker: one segment to the next gate │
-                         │     ▼                                                  │
-                         │  DynamoDB  S3 (pool + audit)  Cognito   Secrets Mgr   │
-                         │  (RunStore)                   (pool)    (Anthropic)   │
-                         │                              │                   │     │
-                         └──────────────────────────────┼───────────────────┼────┘
-                                                         ▼                   ▼
-                                                   Anthropic API        (Anthropic
-                                                   (Haiku + Sonnet)      key)
-```
-
-- **Compute** — the FastAPI app is packaged with Docker (arm64/Graviton) and
-  served on Lambda via **Mangum**; `boto3` is dropped from the bundle (the
-  runtime provides it). A **Function URL** is the entry point.
-- **State** — `RunStore` swaps its in-memory map for **DynamoDB** (one item
-  per run, a `tenant-index` GSI for listing). The sources gate's large
-  candidate pool would blow DynamoDB's 400 KB item limit, so it is offloaded
-  to **S3** and rehydrated on read. The **audit log** becomes a durable S3
-  sink — one immutable object per record, because a run is split across
-  multiple Lambda invocations and a single per-run object would be overwritten.
-- **Async execution** — a survey segment (derive / search / compose) runs for
-  minutes, far past the 30 s Function URL timeout. So the request **schedules**
-  the segment and returns immediately; the Lambda **self-invokes
-  asynchronously** to run it under the full 15-minute budget, and the client
-  polls `GET /runs/{id}`. This is the durable-HITL seam realized: each gate
-  ends one invocation, approval starts the next. Step Functions orchestration
-  is the planned v2.2 evolution of this same seam.
-- **Secrets** — the Anthropic key lives in **Secrets Manager**, fetched once
-  per cold start; never in the image, an env var, or git.
-- **Auth** — the Function URL is `NONE` (no SigV4) but gated in-app by **Cognito
-  JWT verification** (`api/auth`). One path for everyone: machine clients
-  (MCP/CLI) use the OAuth2 client-credentials (M2M) grant; browser users (later
-  slice) sign in. Both send `Authorization: Bearer <token>` over plain HTTP.
-  (v2.0 shipped a shared `X-GAR-API-Key` gate as the interim; v2.1 replaced it —
-  D-206.)
-
-The governance pillars carry over unchanged in intent: **grounding** is the
-same compose-time check; **HITL** gates are now durable across invocations in
-DynamoDB; the **audit log** is the same schema (`schema_version`) written to
-S3; **role-based access** still hides private-idea tools. The boundary
-**auth check** (seam #7) graduated from a stub to Cognito JWT verification.
-
-**Scope of v2.0:** single-tenant lift. **v2.1** then added per-user **identity
-(Cognito)** — JWT verification for browser users and OAuth2 client-credentials
-(M2M) for the MCP/CLI, one verification path (D-206) — **owner-scoped data** (a
-two-axis tenant/owner check, D-202), **sessions** (retain / download / delete,
-D-204), and **public browser hosting** (S3 + CloudFront + Cognito Hosted-UI
-login). The browser waited for real per-user auth rather than shipping a weak
-shared-key-in-JS (the deliberate Option-C call; see `plan.md` §10). **Step
-Functions** orchestration and **per-tenant CMK** are v2.2. The **Bedrock** LLM
-is a wired seam (`GAR_LLM_PROVIDER`), not an implementation.
-
-Verified end-to-end against the live deployment: a governed survey driven
-through the **MCP client** (and via SigV4-signed HTTP before the key gate
-landed) reaches the concept gate with the secret resolving, state in DynamoDB,
-and audit records in S3.
 
 ---
 
@@ -319,14 +333,14 @@ before generation. What began as a seam is now a working stack:
   OpenAI-style endpoint). Why bother: lexical signals reward vocabulary
   *overlap*, so they surface generic high-frequency-term papers and bury
   relevant work phrased differently — a bias measured on live runs (see
-  `plan.md` §5–§6). Embeddings score by *meaning* and correct it. If the
+  `docs/plan.md` §5–§6). Embeddings score by *meaning* and correct it. If the
   embeddings API errors, the reranker logs a warning and falls back to
   BM25 — a rerank failure never fails a run.
 - **Cross-query provenance.** Each candidate records which query angles
   surfaced it (`support` / `matched_queries`), carried to the sources gate
   as metadata.
 - **One shape, uniform downstream.** `PublicSource` is a Protocol (arXiv
-  is the v1 implementation; PubMed / Semantic Scholar / vector indexes
+  is the implementation today; PubMed / Semantic Scholar / vector indexes
   plug in behind the same shape), and every retrieval call produces a
   `SearchResult` with a stable `(source_name, external_id)` pair, so the
   grounding validator and the reranker work identically across sources.
@@ -365,7 +379,7 @@ extra API cost).
   this drops the off-topic tail — which, left in, lets the far-apart
   seeding pick outliers as cluster centers and collapse everything
   on-topic into one mega-cluster (a degeneration observed live; see
-  `plan.md` §6).
+  `docs/plan.md` §6).
 - **Graceful absence.** In BM25 mode there are no embeddings and therefore
   no directions: the report omits the map and the gate shows a single
   relevance-ordered list. Nothing breaks.
@@ -404,6 +418,9 @@ Both ideas-source implementations satisfy the same duck-typed surface
 gates, grounding validator, and RBAC layer don't know or care which one
 is mounted. The choice is made at the API boundary based on which field
 the `POST /runs` request carries (`vault_path` vs `notes_content`).
+Against the cloud backend, all three authenticate the same way: a Cognito
+JWT — M2M client-credentials for the CLI / MCP server, Hosted-UI sign-in
+for the browser.
 
 This is *why* these code paths exist side by side: the CLI gives a
 filesystem-rooted local workflow (with vault write-back and ignore
@@ -417,8 +434,8 @@ behavior-equivalent without parallel maintenance.
 `gar-mcp` lets an MCP client (Claude Code, Claude Desktop) drive a survey.
 The deliberate design choice: it exposes **run management and the three
 HITL gates** — `start_survey`, `get_run_status`, `review_concept`,
-`select_sources`, `approve_report`, `get_report`, `list_runs` — and
-**not** GAR's low-level retrieval tools.
+`select_sources`, `approve_report`, `go_back`, `get_report`, `list_runs`
+— and **not** GAR's low-level retrieval tools.
 
 That matters because the whole point of GAR is that every step is
 grounded, gated, and audited. If the MCP surface offered a raw
@@ -436,14 +453,14 @@ Two design seams make this cheap and forward-compatible:
 
 - **Thin client over the REST API.** The server doesn't import the
   backend; it calls the same HTTP API the Web UI uses (`GAR_API_URL`,
-  default `http://localhost:8000`). After the AWS migration only that URL
-  and an auth header change — the same `gar-mcp` runs against a remote
-  backend. This extends scale seam #2 (UI never calls AWS directly) to a
-  third surface.
+  default `http://localhost:8000`). Pointing it at the cloud backend
+  changes only that URL and the auth header — the same `gar-mcp` drives
+  the deployed Function URL. This extends scale seam #2 (UI never calls
+  AWS directly) to a third surface.
 - **Role-gated tools.** A `GAR_MCP_ROLE` (`public` by default) selects
   which tools appear. Tools above the role are *absent from the schema*,
   not refused at call time — the same structural-absence principle as the
-  RBAC layer. v1.1 ships only public tools; the seam is ready for an
+  RBAC layer. Only public tools ship today; the seam is ready for an
   owner-only ideas search later.
 
 MCP-driven runs are audited like any other: every request carries
@@ -455,7 +472,7 @@ Configure it for Claude Code with a repo-root `.mcp.json`; see
 
 ---
 
-## Scope of v1
+## Scope (v2.1)
 
 ### Does
 
@@ -471,20 +488,32 @@ Configure it for Claude Code with a repo-root `.mcp.json`; see
 - Run each phase on a cost-appropriate model tier (Haiku for
   derive / search, Sonnet for the report).
 - Let the user edit the concept, select adopted candidates, and approve
-  the final report.
+  the final report — or step **back** one gate (sources → concept,
+  report → sources) to revise a decision (Web UI buttons and MCP
+  `go_back`; the CLI's gates are forward-only).
 - Compose a structured Markdown report with required sections (concept,
   referenced notes, similar related work, hedged assessment, development
   suggestions, references split into adopted vs not).
 - Save the report with a date-based filename (suffix on same-day reruns),
   never overwriting, and append the filename to `.ignore`.
-- Stream activity events to the frontend as the agent works.
+- Show progress while a segment runs: the browser polls run state and an
+  activity feed derived from the audit log.
+- Authenticate every client through one Cognito path — M2M
+  client-credentials for the MCP/CLI, Hosted-UI sign-in for the browser —
+  with each run owner-scoped to the verified identity.
+- Run each survey segment asynchronously on AWS with run state durable in
+  DynamoDB and the audit trail in S3; list, download, and delete past
+  sessions.
 
 ### Doesn't (Future Work, with explicit seams left)
+
+Each "doesn't" below has a matching convention in the codebase that keeps
+it cheap to add later — see [Seven scale seams](#seven-scale-seams-baked-into-v1).
 
 - **PDF / image ingestion** on the private side. The reader interface is
   ready to accept new file types; only Markdown is wired.
 - **Public-source PDF body extraction**. arXiv returns title + abstract +
-  metadata only in v1. The seam to add full-text retrieval is in the
+  metadata only. The seam to add full-text retrieval is in the
   source interface.
 - **Additional public sources**. PubMed, Semantic Scholar, Crossref,
   IEEE Xplore — each one is a new `PublicSource` implementation.
@@ -493,13 +522,13 @@ Configure it for Claude Code with a repo-root `.mcp.json`; see
 - **Structure-aware candidate selection & count-sizing.** Directions
   cluster the pool, but selecting a diverse top-set (MMR-style) and
   probing result counts to size the search up front are future work
-  (see `plan.md` §6).
-- **Multi-tenant runtime**. The seams are in (`tenant_id` on every
-  record; authz check at the API boundary; ToolRegistry is per-context),
-  but v1/v2.0 have one user. Per-user identity (Cognito) is v2.1.
-- **AWS deployment**. v2.0 deploys the backend (Lambda + DynamoDB + S3 +
-  Secrets Manager) — see the "Architecture (v2.0)" section and
-  `docs/deploy.md`. Step Functions orchestration and per-tenant CMK are v2.2.
+  (see `docs/plan.md` §6).
+- **Multi-tenant operation**. Per-user identity landed in v2.1 and every
+  record carries `tenant_id`, but there is one tenant today — no tenant
+  onboarding, quotas, or isolation policies.
+- **Step Functions orchestration & per-tenant CMK**. The async self-invoke
+  worker realizes the durable-HITL seam; Step Functions wait-for-callback
+  is its planned evolution.
 - **Bedrock-backed LLM**. The `LLMClient` Protocol is the swap point and the
   config slot is wired (`GAR_LLM_PROVIDER`, `BedrockLLM` stub); the Bedrock
   call itself is unimplemented.
@@ -510,28 +539,35 @@ Configure it for Claude Code with a repo-root `.mcp.json`; see
 
 ## Seven scale seams baked into v1
 
-These are conventions the codebase follows so that adding the missing
-pieces above doesn't require a rewrite. None of them add meaningful code
-volume; together they keep the door open.
+These are conventions the v1 codebase followed so that adding the missing
+pieces in [Doesn't](#doesnt-future-work-with-explicit-seams-left) above
+wouldn't require a rewrite. None of them add meaningful code volume.
+v2.x was the test of that bet — each item below records whether the seam
+has been cashed in.
 
 1. **`tenant_id` everywhere.** Every audit record, `RunState`, and
-   adopted source carries one. v1 hard-codes `"default"`.
+   adopted source carries one. Still a single `"default"` tenant — not
+   yet cashed in.
 2. **The UI never calls AWS directly.** Even in dev, the frontend talks
-   only to the FastAPI backend. The data plane is one hop away from
-   wherever the backend ends up running.
+   only to the FastAPI backend. **Cashed in:** the hosted SPA (and the
+   MCP server) still talk only to the Function URL — one hop.
 3. **Agent state is externalised.** `RunState` is a frozen dataclass
-   saved to a `RunStore`. v1 uses an in-process dict; a DynamoDB
-   implementation is a 1-class swap.
+   saved to a `RunStore`. **Cashed in:** v2.0 dropped `DynamoDbRunStore`
+   in as the predicted 1-class swap (plus an S3 pool offload).
 4. **HITL gates are durable state, not in-flight awaits.** When the
    agent reaches a gate, its state on disk is enough to resume from a
-   different process. This is the Step-Functions-`wait-for-callback`
-   pattern, written for in-process v1.
+   different process — the Step-Functions-`wait-for-callback` pattern,
+   written for in-process v1. **Cashed in:** on AWS each gate really does
+   end one Lambda invocation, and approval starts the next.
 5. **The LLM client is a Protocol.** Anthropic ↔ Bedrock is a one-line
-   constructor swap.
+   constructor swap. Not yet cashed in — `BedrockLLM` is a wired stub
+   (`GAR_LLM_PROVIDER`).
 6. **Audit log carries `schema_version`.** Schema evolution doesn't
-   strand old logs.
-7. **Authorization is a function at the API boundary.** v1 always
-   returns True; the call sites already exist.
+   strand old logs. **Cashed in** at 1.1, when client attribution
+   (`X-GAR-Client`) was added without stranding 1.0 records.
+7. **Authorization is a function at the API boundary.** v1 stubbed it
+   always-True at the exact call sites where a real check belonged.
+   **Cashed in:** v2.1 replaced the stub with Cognito JWT verification.
 
 ---
 
@@ -559,20 +595,22 @@ The backend writes its audit log to `./audit.jsonl` (gitignored). The
 frontend's Vite dev server proxies `/runs` and `/healthz` to the backend
 so the page can use relative URLs.
 
-### Deploying to AWS (v2.0)
+### Deploying to AWS
 
 The same backend runs on AWS — see **`docs/deploy.md`** for the full
 deploy / re-deploy / destroy runbook. In short, from `infra/` with `deploy`
 credentials exported and Docker running:
 
 ```bash
-cdk deploy GarDataStack GarAuthStack GarBackendStack --require-approval never
+cdk deploy GarDataStack GarAuthStack GarBackendStack GarFrontendStack \
+  --require-approval never
 ```
 
 then set the Anthropic key into its Secrets Manager secret and point the MCP
 server at the Function URL with its Cognito M2M credentials
 (`GAR_API_URL` + `GAR_COGNITO_*`). DynamoDB, S3 (state pool + audit log), the
-Cognito pool, Lambda, and the JWT gate come up across the three stacks.
+Cognito pool, Lambda + the JWT gate, and the CloudFront-hosted SPA come up
+across the four stacks.
 
 ### CLI — local-mode shortcut
 
@@ -593,7 +631,7 @@ The browser UI uses the *content-upload* path instead (no filesystem
 access on the backend side) and exists alongside the CLI; the agent
 loop and governance layer are shared. See
 [Three clients, one governed loop](#three-clients-one-governed-loop)
-below.
+above.
 
 ### MCP server — drive GAR from an MCP client
 
@@ -659,7 +697,7 @@ backend/src/gar_backend/
 ├── api/                HTTP layer
 │   ├── runs.py         POST /runs · GET /runs · GET/DELETE /runs/{id} · /report
 │   ├── gates.py        POST /runs/{id}/gates/{concept,sources,report}
-│   ├── stream.py       GET /runs/{id}/events  (SSE; unused by the v2 browser)
+│   ├── stream.py       GET /runs/{id}/events  (SSE; the browser polls instead)
 │   ├── segments.py     run a segment off the request (in-process / Lambda self-invoke)
 │   ├── agent_wiring.py build AgentContext from a request or a stored run
 │   ├── deps.py         DI providers (singletons; overridden in tests)
@@ -708,7 +746,8 @@ frontend/src/
 infra/                  AWS CDK (Python) — Data + Auth + Backend + Frontend deployed;
                         Workflow scaffold (see docs/deploy.md)
 backend/tests/          453 tests, mirrors src/ layout
-spec.md                 Working spec (Japanese)
+docs/                   spec.md (working spec, Japanese) · plan.md (decision log) ·
+                        deploy runbook · architecture diagrams · MCP guide
 CLAUDE.md               Notes for Claude Code working in this repo
 ```
 

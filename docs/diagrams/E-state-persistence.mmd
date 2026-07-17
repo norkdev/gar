@@ -1,0 +1,17 @@
+flowchart TB
+  LOOP(["agent loop"]) --> RSPROTO["RunStore (Protocol)<br/>get · save · list · delete"]
+  SEL["make_run_store()<br/>GAR_RUNS_TABLE set?"] --> RSPROTO
+
+  RSPROTO -- "local / tests" --> MEM["InMemoryRunStore<br/>dict per process"]
+  RSPROTO -- "AWS" --> DDB["DynamoDbRunStore<br/>table: gar-runs"]
+  DDB -- "pool too large" --> S3P["S3 candidate-pool offload"]
+  RSPROTO --> CHK["checkpoints.py<br/>resumable snapshots"]
+
+  GOV(["governance"]) --> ALOG["AuditLogger.log(AuditRecord)"]
+  ALOG --> ASINK["AuditSink (Protocol)"]
+  ASINK -- "local" --> FAS["FileAuditSink<br/>audit.jsonl"]
+  ASINK -- "AWS" --> SAS["S3AuditSink<br/>one object/record:<br/>&#123;prefix&#125;/&#123;tenant&#125;/&#123;run&#125;/&#123;ts&#125;-&#123;nonce&#125;-&#123;seq&#125;.json"]
+
+  AR["AuditReader.read_for_run<br/>(tenant, run, since)"] --> ACT["GET /runs/&#123;id&#125;/activity<br/>(polling progress feed)"]
+  FAS -.-> AR
+  SAS -.-> AR
