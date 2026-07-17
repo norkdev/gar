@@ -37,7 +37,7 @@ audit*.jsonl
 !.mcp.json.example
 
 # Local-only design notes (kept out of the public repo)
-implementation_brief.md
+notes/
 
 # OS / editor
 .DS_Store
