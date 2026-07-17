@@ -39,6 +39,9 @@ audit*.jsonl
 # Local-only design notes (kept out of the public repo)
 notes/
 
+# Local screen recordings (README embeds are uploaded elsewhere, e.g. user-attachments)
+movie/
+
 # OS / editor
 .DS_Store
 Thumbs.db
