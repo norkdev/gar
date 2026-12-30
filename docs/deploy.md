@@ -23,7 +23,7 @@ re-bootstrap needed on re-deploy.
 
 ## Prerequisites
 
-- `uv sync --all-packages` done; CDK CLI installed (`npm i -g aws-cdk`).
+- `uv sync --all-packages` done; CDK CLI installed (`npm i -g aws-cdk@latest`; 2.1153.0 or newer).
 - **Docker running** — the Lambda asset is Docker-bundled (arm64).
 - **Frontend built** — `GarFrontendStack` deploys `frontend/dist`:
   ```bash
