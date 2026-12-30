@@ -39,3 +39,20 @@ def _hermetic_reranker_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "GAR_COGNITO_SCOPE",
     ):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_aws_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the suite off the developer's real AWS credentials.
+
+    Building a boto3 client resolves credentials, so the ambient profile would
+    leak in: an ``aws login`` profile fails outright without ``botocore[crt]``,
+    and a working one would let an unmocked call reach the real account.
+    """
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", "/dev/null")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
